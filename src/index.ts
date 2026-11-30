@@ -3,9 +3,11 @@
 
 import { MarqueeApp } from "./application/MarqueeApp";
 import { EveyBridge } from "./adapters/evey/EveyBridge";
-import { GlRenderer } from "./adapters/render/GlRenderer";
+import { DomRenderer } from "./adapters/render/DomRenderer";
+import { shrinkPoster } from "./adapters/render/shrinkPoster";
 
 new MarqueeApp({
-  renderer: new GlRenderer(),
+  renderer: new DomRenderer(),
   bridge: new EveyBridge(),
+  shrink: shrinkPoster,
 }).start();

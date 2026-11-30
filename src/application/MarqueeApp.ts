@@ -1,37 +1,47 @@
 // Application layer: orchestrates ports around the domain.
-//   init -> load the caller's library -> pick a wall-sized, seeded sample of
-//   posters -> lay out the wall -> push it to the renderer.
-// The renderer owns per-frame timing/pointer-picking; this layer only reacts
-// to its activate/hover callbacks and drives the roulette moment.
-// All timers/listeners are owned here and released in dispose().
+//   init -> plan the wall for this surface -> load the caller's library ->
+//   pick a seeded sample of posters -> build the wall -> stream the poster
+//   images in, a few at a time.
+// The wall shows up at once with coloured placeholders; posters fade in as
+// they arrive. All timers and listeners are owned here and released in
+// dispose().
 
 import type { HostBridge, HostInit } from "../domain/ports/HostBridge";
 import type { SceneRenderer } from "../domain/ports/SceneRenderer";
 import type { MediaSummary } from "../domain/model/media";
-import { buildWallLayout } from "../domain/services/wallLayout";
 import { selectWallPosters } from "../domain/services/posterSelection";
-import { planRouletteSpin } from "../domain/services/roulette";
-import { WALL_GEOMETRY } from "../domain/services/wallGeometry";
+import { effectiveDpr, planWall, type WallPlan } from "../domain/services/wallPlan";
+import { runPool } from "../domain/services/pool";
 import { translate } from "../i18n/labels";
 import { createOverlay, type OverlayHandle } from "../ui/overlay";
 
 // Long-open dashboard tabs still occasionally pick up newly added titles.
 const LIBRARY_REFRESH_MS = 30 * 60 * 1000;
 
-// How long the elected winner is held (hero card + live countdown) before we
-// auto-open its detail page - long enough to decide "watch it, or reroll".
+// How long the elected winner is held before its page opens by itself: long
+// enough to decide "watch it, or spin again".
 const WINNER_HOLD_MS = 8000;
 
-interface Deps {
+// CSS width of the pick card's poster at most (see overlay .mq-pick-poster).
+const PICK_POSTER_CSS_WIDTH = 200;
+
+export interface Deps {
   renderer: SceneRenderer;
   bridge: HostBridge;
+  // Turns the relayed poster into the small image the card draws.
+  shrink?: (url: string, width: number) => Promise<string>;
 }
 
 export class MarqueeApp {
   private overlay: OverlayHandle | null = null;
   private init: HostInit | null = null;
+  private plan: WallPlan | null = null;
+  private library: MediaSummary[] = [];
   private posters: MediaSummary[] = [];
-  private posterUrls: string[] = [];
+  private posterCache = new Map<string, string>();
+  private seed = 0;
+  private generation = 0;
+
   private spinning = false;
   private picking = false;
   private pickedId = "";
@@ -39,14 +49,18 @@ export class MarqueeApp {
   private landDeadline = 0;
 
   private refreshTimer = 0;
+  private resizeTimer = 0;
+  private observer: IntersectionObserver | null = null;
+  private offscreen = false;
   private disposed = false;
   private booted = false;
 
   private onPageHide = () => this.dispose();
-  private onResize = () => this.requestHeight();
-  private onVisible = () => {
-    if (!document.hidden) void this.loadLibrary();
+  private onResize = () => {
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = window.setTimeout(() => this.replan(), 200);
   };
+  private onVisible = () => this.updatePaused();
 
   constructor(private deps: Deps) {}
 
@@ -57,14 +71,18 @@ export class MarqueeApp {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.generation++;
     clearInterval(this.refreshTimer);
     clearInterval(this.countdownTimer);
+    clearTimeout(this.resizeTimer);
+    this.observer?.disconnect();
     window.removeEventListener("pagehide", this.onPageHide);
     window.removeEventListener("resize", this.onResize);
     document.removeEventListener("visibilitychange", this.onVisible);
     this.deps.renderer.dispose();
     this.overlay?.dispose();
     this.overlay = null;
+    this.posterCache.clear();
   }
 
   // ---- internals ----------------------------------------------------------
@@ -79,109 +97,185 @@ export class MarqueeApp {
     document.body.style.background = "transparent";
     document.body.style.overflow = "hidden";
 
-    this.overlay = createOverlay(document.body);
-    this.deps.renderer.mount(this.overlay.canvasHost);
-    this.overlay.setCtaLabel(translate("cta", init.locale));
-    this.overlay.onCtaClick(() => this.spin());
-    this.overlay.setHeroWatchLabel(translate("watch_now", init.locale));
-    this.overlay.onHeroWatch(() => this.watchPicked());
+    const overlay = createOverlay(document.body, init.surface);
+    this.overlay = overlay;
+    this.deps.renderer.mount(overlay.sceneHost, init.surface);
+    overlay.setCtaLabel(translate("cta", init.locale));
+    overlay.onCtaClick(() => this.spin());
+    overlay.setWatchLabel(translate("watch_now", init.locale));
+    overlay.setKicker(translate("tonight", init.locale));
+    overlay.onWatch(() => this.watchPicked());
+    overlay.onCancel(() => this.cancel());
     this.deps.renderer.onActivate((index) => this.activate(index));
-    this.deps.renderer.onHover((index) => this.hover(index));
 
-    this.requestHeight();
+    this.plan = this.computePlan();
+    this.deps.bridge.resize(this.plan.height);
+
     window.addEventListener("resize", this.onResize);
     window.addEventListener("pagehide", this.onPageHide);
     document.addEventListener("visibilitychange", this.onVisible);
+    if (typeof IntersectionObserver !== "undefined") {
+      this.observer = new IntersectionObserver((entries) => {
+        this.offscreen = entries.every((e) => !e.isIntersecting);
+        this.updatePaused();
+      });
+      this.observer.observe(document.body);
+    }
 
-    await this.loadLibrary();
+    await this.loadLibrary(true);
     if (this.disposed) return;
-    this.refreshTimer = window.setInterval(() => void this.loadLibrary(), LIBRARY_REFRESH_MS);
+    this.refreshTimer = window.setInterval(() => {
+      if (!this.spinning && !this.picking) void this.loadLibrary(true);
+    }, LIBRARY_REFRESH_MS);
   }
 
-  private requestHeight(): void {
-    const w = window.innerWidth || document.documentElement.clientWidth || 800;
-    const h = w < 420 ? 220 : w < 700 ? 280 : 340;
-    this.deps.bridge.resize(h);
+  private computePlan(): WallPlan {
+    const width = window.innerWidth || document.documentElement.clientWidth || 800;
+    return planWall({
+      surface: this.init?.surface ?? "web",
+      width,
+      suggestedHeight: this.init?.suggestedHeight,
+      dpr: window.devicePixelRatio || 1,
+    });
   }
 
-  private async loadLibrary(): Promise<void> {
+  private updatePaused(): void {
+    this.deps.renderer.setPaused(document.hidden || this.offscreen);
+  }
+
+  private replan(): void {
+    if (this.disposed) return;
+    const next = this.computePlan();
+    const prev = this.plan;
+    this.plan = next;
+    if (prev && prev.height !== next.height) this.deps.bridge.resize(next.height);
+    if (prev && prev.rows === next.rows && prev.perRow === next.perRow && prev.rowHeight === next.rowHeight) return;
+    if (this.spinning || this.picking) return;
+    this.buildWall();
+  }
+
+  private async loadLibrary(reseed: boolean): Promise<void> {
     if (this.disposed || !this.overlay) return;
     const items = await this.deps.bridge.listMedia();
     if (this.disposed) return;
-
-    const capacity = this.deps.renderer.getCapacity();
-    // Reseeded on every (re)load so a periodic refresh brings a fresh mix
-    // without needing the user to reload the page.
-    const seed = (Date.now() ^ (items.length * 2654435761)) >>> 0;
-    this.posters = selectWallPosters(items, capacity.posterCount, seed);
-
-    if (this.posters.length === 0) {
-      this.overlay.setEmptyMessage(translate("empty", this.init?.locale));
-      return;
-    }
-    this.overlay.setEmptyMessage(null);
-
-    const layout = buildWallLayout({
-      count: this.posters.length,
-      rows: capacity.rows,
-      colSpacing: WALL_GEOMETRY.colSpacing,
-      rowRise: WALL_GEOMETRY.rowRise,
-      rowScaleFalloff: WALL_GEOMETRY.rowScaleFalloff,
-      rowStaggerFraction: WALL_GEOMETRY.rowStaggerFraction,
-    });
-
-    // The sandbox CSP blocks the external CDN poster URL and its opaque origin
-    // taints cross-origin textures - so resolve each poster to a host-relayed
-    // data: URL. Parallel + best-effort: a failed one keeps its placeholder.
-    const dataUrls = await Promise.all(
-      this.posters.map((p) => this.deps.bridge.readPoster(p.id).catch(() => "")),
-    );
-    if (this.disposed) return;
-    // Kept for the DOM hero card, which blows up the same host-relayed poster
-    // the wall texture uses (no second fetch).
-    this.posterUrls = dataUrls;
-
-    this.deps.renderer.setWall({
-      layout,
-      posters: this.posters.map((p, i) => ({ id: p.id, title: p.title, posterUrl: dataUrls[i] || "" })),
-    });
+    this.library = items;
+    if (reseed) this.seed = (Date.now() ^ (items.length * 2654435761)) >>> 0;
+    this.buildWall();
   }
 
-  // "Ce soir, on regarde ?" - spins the wheel, then the renderer's onLanded
-  // callback shows the elected poster's title as a "tap to watch" hint.
+  private buildWall(): void {
+    const overlay = this.overlay;
+    const plan = this.plan;
+    if (!overlay || !plan) return;
+    const gen = ++this.generation;
+
+    this.posters = selectWallPosters(this.library, plan.posterCount, this.seed);
+    if (this.posters.length === 0) {
+      overlay.setEmptyMessage(translate("empty", this.init?.locale));
+      this.deps.renderer.setWall(plan, []);
+      return;
+    }
+    overlay.setEmptyMessage(null);
+    this.deps.renderer.setWall(
+      plan,
+      this.posters.map((p) => ({ id: p.id, title: p.title, year: p.year })),
+    );
+
+    // Only the posters still on the wall stay cached.
+    const keep = new Set(this.posters.map((p) => p.id));
+    for (const id of Array.from(this.posterCache.keys())) if (!keep.has(id)) this.posterCache.delete(id);
+
+    const shrink = this.deps.shrink;
+    void runPool(
+      this.posters,
+      plan.loadConcurrency,
+      async (poster, index) => {
+        let url = this.posterCache.get(poster.id);
+        if (url === undefined) {
+          const raw = await this.deps.bridge.readPoster(poster.id);
+          if (gen !== this.generation) return;
+          url = raw && shrink ? (await shrink(raw, plan.posterWidth).catch(() => raw)) || raw : raw;
+          if (gen !== this.generation) return;
+          this.posterCache.set(poster.id, url);
+        }
+        this.deps.renderer.setPosterImage(index, url);
+      },
+      () => gen !== this.generation || this.disposed,
+    );
+  }
+
+  // "Tonight, what are we watching?" - spins the spotlight across the cards
+  // on screen, then holds the winner in the pick card.
   private spin(): void {
     if (this.spinning || this.posters.length === 0 || !this.overlay) return;
     this.stopCountdown();
     this.picking = false;
-    this.overlay.hideHero();
-    const plan = planRouletteSpin(this.posters.length, Date.now());
-    if (plan.winnerIndex < 0) return;
+    this.overlay.hidePick();
+    this.deps.renderer.resetRoulette();
+    const started = this.deps.renderer.runRoulette(Date.now() >>> 0, (index) => this.landed(index));
+    if (!started) return;
     this.spinning = true;
     this.overlay.setCtaBusy(true);
     this.overlay.setCtaLabel(translate("spinning", this.init?.locale));
-    this.deps.renderer.runRoulette(plan, (index) => this.landed(index));
+    this.overlay.setCancel(translate("cancel", this.init?.locale));
+  }
+
+  // Changed our mind: stop the wheel or drop the pick, back to the wall.
+  private cancel(): void {
+    if (!this.spinning && !this.picking) return;
+    this.stopCountdown();
+    this.spinning = false;
+    this.picking = false;
+    this.pickedId = "";
+    this.deps.renderer.resetRoulette();
+    const overlay = this.overlay;
+    if (!overlay) return;
+    overlay.hidePick();
+    overlay.setCtaBusy(false);
+    overlay.setCtaLabel(translate("cta", this.init?.locale));
+    overlay.setCancel(null);
   }
 
   private landed(index: number): void {
     this.spinning = false;
-    if (this.disposed || !this.overlay) return;
-    this.overlay.setCtaBusy(false);
+    const overlay = this.overlay;
+    if (this.disposed || !overlay) return;
+    overlay.setCtaBusy(false);
+    overlay.setCtaLabel(translate("retry", this.init?.locale));
     const poster = this.posters[index];
     if (!poster) {
-      this.overlay.setCtaLabel(translate("cta", this.init?.locale));
+      overlay.setCtaLabel(translate("cta", this.init?.locale));
+      this.deps.renderer.resetRoulette();
       return;
     }
-    // The wheel picked one: blow it up in the hero card (poster + title), let
-    // the CTA become "reroll", and run a LIVE countdown so the user can decide
-    // to watch it, tap "watch now", or reroll before it auto-opens.
     this.picking = true;
     this.pickedId = poster.id;
-    this.overlay.showHero("pick", this.posterUrls[index] || "", poster.title);
-    this.overlay.setCtaLabel(translate("retry", this.init?.locale));
-    this.landDeadline = Date.now() + WINNER_HOLD_MS;
-    this.tickCountdown(poster.id);
-    this.stopCountdown();
-    this.countdownTimer = window.setInterval(() => this.tickCountdown(poster.id), 200);
+    // A short beat on the lit card before the pick card covers the wall.
+    window.setTimeout(() => {
+      if (this.disposed || !this.picking || this.pickedId !== poster.id) return;
+      overlay.showPick({
+        posterUrl: this.posterCache.get(poster.id) ?? "",
+        title: poster.title,
+        year: poster.year,
+        holdMs: WINNER_HOLD_MS,
+      });
+      this.landDeadline = Date.now() + WINNER_HOLD_MS;
+      this.tickCountdown(poster.id);
+      this.stopCountdown();
+      this.countdownTimer = window.setInterval(() => this.tickCountdown(poster.id), 250);
+      void this.sharpenPick(poster.id);
+    }, 650);
+  }
+
+  // The wall's copy is sized for a small card; the pick card shows the
+  // poster about twice as big, so it asks for its own, sharper copy.
+  private async sharpenPick(id: string): Promise<void> {
+    const shrink = this.deps.shrink;
+    const width = Math.round(PICK_POSTER_CSS_WIDTH * effectiveDpr(window.devicePixelRatio));
+    const raw = await this.deps.bridge.readPoster(id);
+    if (!raw || this.disposed || !this.picking || this.pickedId !== id) return;
+    const url = shrink ? (await shrink(raw, width).catch(() => raw)) || raw : raw;
+    if (url && this.picking && this.pickedId === id) this.overlay?.setPickPoster(url);
   }
 
   private tickCountdown(posterId: string): void {
@@ -193,9 +287,7 @@ export class MarqueeApp {
       return;
     }
     const secs = Math.ceil(remainingMs / 1000);
-    this.overlay.setHeroCountdown(
-      translate("opening_in", this.init?.locale).replace("{s}", String(secs)),
-    );
+    this.overlay.setCountdown(translate("opening_in", this.init?.locale).replace("{s}", String(secs)));
   }
 
   private stopCountdown(): void {
@@ -203,34 +295,26 @@ export class MarqueeApp {
     this.countdownTimer = 0;
   }
 
-  // The "watch now" button on the pick card: skip the rest of the countdown.
   private watchPicked(): void {
     if (this.picking && this.pickedId) this.goToMedia(this.pickedId);
   }
 
-  private hover(index: number | null): void {
-    if (!this.overlay || this.picking) return; // never override the pick card
-    if (index === null) {
-      this.overlay.hideHero();
-      return;
-    }
-    const poster = this.posters[index];
-    if (!poster) {
-      this.overlay.hideHero();
-      return;
-    }
-    this.overlay.showHero("preview", this.posterUrls[index] || "", poster.title);
-  }
-
   private activate(index: number): void {
+    if (this.picking) return;
     const poster = this.posters[index];
-    if (!poster) return;
-    this.goToMedia(poster.id);
+    if (poster) this.goToMedia(poster.id);
   }
 
   private goToMedia(id: string): void {
     this.stopCountdown();
     this.picking = false;
-    if (!this.disposed) this.deps.bridge.navigate(`/media/${id}`);
+    if (this.disposed) return;
+    this.overlay?.setCancel(null);
+    // Back to the moving wall behind the navigation, in case the host keeps
+    // this frame alive (TV panels do).
+    this.overlay?.hidePick();
+    this.overlay?.setCtaLabel(translate("cta", this.init?.locale));
+    this.deps.renderer.resetRoulette();
+    this.deps.bridge.navigate(`/media/${id}`);
   }
 }

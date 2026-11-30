@@ -3,6 +3,14 @@
 
 import type { HostBridge, HostInit } from "../../domain/ports/HostBridge";
 import type { MediaSummary } from "../../domain/model/media";
+import { normalizeSurface } from "../../domain/services/wallPlan";
+
+interface RawInit {
+  locale?: string;
+  theme?: string;
+  surface?: string;
+  suggestedHeight?: number;
+}
 
 interface RawPublicMediaItem {
   id?: string;
@@ -16,7 +24,7 @@ interface RawListResponse {
 }
 
 interface EveyGlobal {
-  onInit(cb: (data: { locale?: string; theme?: string }) => void): void;
+  onInit(cb: (data: RawInit) => void): void;
   resize(height: number): void;
   navigate(path: string): void;
   media?: {
@@ -44,16 +52,29 @@ function toMediaSummary(raw: RawPublicMediaItem): MediaSummary | null {
 }
 
 export class EveyBridge implements HostBridge {
+  private warned = false;
+
+  // One line in the console for the first poster that fails, so a wall of
+  // placeholders says why without flooding the console.
+  private warnOnce(message: string): void {
+    if (this.warned) return;
+    this.warned = true;
+    console.warn(`[marquee] ${message}`);
+  }
+
   onReady(cb: (init: HostInit) => void): void {
-    const normalize = (locale?: string, theme?: string): HostInit => ({
-      locale: locale ?? "en",
-      theme: theme ?? "dark",
+    const normalize = (data: RawInit | undefined): HostInit => ({
+      locale: data?.locale ?? "en",
+      theme: data?.theme ?? "dark",
+      surface: normalizeSurface(data?.surface),
+      suggestedHeight:
+        typeof data?.suggestedHeight === "number" && data.suggestedHeight > 0 ? data.suggestedHeight : undefined,
     });
     if (typeof window !== "undefined" && window.evey) {
-      window.evey.onInit((data) => cb(normalize(data?.locale, data?.theme)));
+      window.evey.onInit((data) => cb(normalize(data)));
     } else {
       // Standalone dev: no host bridge.
-      cb(normalize(navigator?.language, undefined));
+      cb(normalize({ locale: navigator?.language }));
     }
   }
 
@@ -70,8 +91,11 @@ export class EveyBridge implements HostBridge {
     if (!api?.poster || !id) return "";
     try {
       const url = await api.poster(id);
-      return typeof url === "string" ? url : "";
-    } catch {
+      if (typeof url === "string" && url) return url;
+      this.warnOnce(`media.poster returned no image for ${id}`);
+      return "";
+    } catch (err) {
+      this.warnOnce(`media.poster failed for ${id}: ${(err as Error)?.message ?? String(err)}`);
       return "";
     }
   }

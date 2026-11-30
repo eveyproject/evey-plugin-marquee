@@ -6,9 +6,9 @@
 
 ## What it does
 
-- 🖼️ **A wall of your own posters** that slowly scrolls on the home screen, lit by a moving spotlight.
+- 🖼️ **A wall of your own posters** that slowly drifts on the home screen, under a row of marquee lights.
 - 👆 **Hover a poster** to see its title, **click it** to open the film.
-- 🎰 **"Tonight, what are we watching?"** spins a roulette that lands on one of your titles. Click **Watch now**, or let it open the film by itself a few seconds later. Not convinced? **Spin again**.
+- 🎰 **"Tonight, what are we watching?"** spins a roulette that lands on one of your titles. Click **Watch now**, or let it open the film by itself a few seconds later. Not convinced? **Spin again**, or **Cancel** to go back to the wall.
 - 👀 **Everyone sees their own wall**: only what that profile is allowed to watch.
 
 ![The roulette has picked a film](docs/pick.webp)
@@ -34,13 +34,14 @@ The wall shows up on everyone's home screen right away. There is nothing to set.
 
 **The wall is empty.** Add films or series to a library: the wall lights up with their posters.
 
-**It looks simpler on an old computer.** On a modest graphics chip it shows fewer posters and drops the reflections, so it stays smooth. It also slows down for people who asked their system for reduced motion.
+**Does it work on a phone or a TV?** Yes. A phone and a TV get fewer posters than a computer, a TV gets one row of bigger ones you can browse with the remote, so it stays light on small devices. The wall stops moving for people who asked their system for reduced motion.
 
 <details>
 <summary><b>For developers</b></summary>
 
 - Permission `public`: titles and posters through the host bridge. Slot: `home.section`.
-- The wall is drawn in WebGL; the poster images come through `evey.media.poster` as `data:` URLs, so the sandbox never loads a remote image.
+- The wall is plain DOM moved by CSS animations, no WebGL. The poster images come through `evey.media.poster` as `data:` URLs, so the sandbox never loads a remote image; a poster bigger than its card is shrunk once in a 2D canvas.
+- How many posters a wall holds, and how many are fetched at once, depends on the surface the host reports (`web`, `mobile`, `tv`): see `src/domain/services/wallPlan.ts`.
 
 ### Build and release
 

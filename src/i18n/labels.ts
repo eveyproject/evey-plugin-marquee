@@ -12,7 +12,8 @@ export const LABELS: LabelDict = {
     de: "Was schauen wir heute?",
   },
   spinning: { en: "Picking something…", fr: "Sélection en cours…", es: "Eligiendo algo…", de: "Wähle etwas aus…" },
-  play_hint: { en: "Tap to watch", fr: "Toucher pour regarder", es: "Toca para ver", de: "Zum Ansehen tippen" },
+  tonight: { en: "Tonight's pick", fr: "Ce soir, ce sera", es: "Esta noche toca", de: "Heute Abend" },
+  cancel: { en: "Cancel", fr: "Annuler", es: "Cancelar", de: "Abbrechen" },
   retry: { en: "Spin again", fr: "Relancer", es: "Girar de nuevo", de: "Nochmal drehen" },
   watch_now: { en: "Watch now", fr: "Regarder maintenant", es: "Ver ahora", de: "Jetzt ansehen" },
   // {s} is substituted with the live remaining whole seconds.

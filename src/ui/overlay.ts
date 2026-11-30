@@ -1,331 +1,409 @@
-// Vanilla-DOM widget shell: the WebGL canvas host, the discreet "Tonight,
-// what are we watching?" CTA button, a hover title label, and the empty-
-// library message. Responsive sizing follows the weather/cosmos pattern:
-// CSS clamp() on container-query units, falling back to vw.
+// The widget shell around the wall: the "Tonight, what are we watching?"
+// button, the empty-library message, and the pick card the roulette opens
+// on its winner (poster, title, live countdown, "watch now").
+
+import type { Surface } from "../domain/services/wallPlan";
+
+export interface PickCard {
+  posterUrl: string;
+  title: string;
+  year?: number;
+  holdMs: number;
+}
 
 export interface OverlayHandle {
-  canvasHost: HTMLElement;
+  sceneHost: HTMLElement;
   setCtaLabel(text: string): void;
   setCtaBusy(busy: boolean): void;
   onCtaClick(cb: () => void): void;
-  setTitle(text: string | null): void;
   setEmptyMessage(text: string | null): void;
-  // The hero card: a big, readable blow-up of one poster over a dimmed wall.
-  // "preview" = pointer hover (non-interactive, wall stays hoverable beneath);
-  // "pick" = the elected roulette winner (interactive: a live countdown +
-  // "watch now" button). Same fixed centred position in both modes, so moving
-  // between posters only swaps the image/title - no jumpy re-anchoring.
-  showHero(mode: "preview" | "pick", posterUrl: string, title: string): void;
-  setHeroCountdown(text: string | null): void;
-  setHeroWatchLabel(text: string): void;
-  onHeroWatch(cb: () => void): void;
-  hideHero(): void;
+  showPick(pick: PickCard): void;
+  setCountdown(text: string): void;
+  setWatchLabel(text: string): void;
+  setKicker(text: string): void;
+  onWatch(cb: () => void): void;
+  // Swaps in a sharper poster for the pick card once it arrives.
+  setPickPoster(url: string): void;
+  hidePick(): void;
+  // "Cancel" next to the main button while the wheel spins or a pick waits.
+  setCancel(label: string | null): void;
+  onCancel(cb: () => void): void;
   dispose(): void;
 }
 
-const BASE_CSS = `
+const FONT = "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+
+const CSS = `
 .mq-root {
   position: relative;
   width: 100%;
   height: 100vh;
   border-radius: 16px;
   overflow: hidden;
-  background: #05070a;
+  background: #070709;
+  font-family: ${FONT};
+  color: #f5efe0;
 }
 .mq-scene { position: absolute; inset: 0; }
-.mq-cta {
+.mq-cta-bar {
   position: absolute;
-  left: 50%;
-  bottom: clamp(10px, 5cqi, 22px);
-  transform: translateX(-50%);
-  /* Above the hero veil (z-index 3) so "reroll" stays clickable while the
-     elected pick is held. */
-  z-index: 4;
-  padding: clamp(6px, 2cqi, 10px) clamp(14px, 4cqi, 22px);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  padding: 26px 16px 12px;
+  background: linear-gradient(180deg, rgba(7,7,9,0) 0%, rgba(7,7,9,0.82) 55%, #070709 100%);
+  pointer-events: none;
+}
+.mq-cta {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 18px 9px 14px;
   border-radius: 999px;
-  border: 1px solid rgba(255,255,255,0.28);
-  background: rgba(10,10,14,0.55);
-  backdrop-filter: blur(6px);
-  color: #f5efe0;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(11px, 3.2cqi, 14px);
+  border: 1px solid rgba(255,214,140,0.45);
+  background: linear-gradient(180deg, rgba(40,30,18,0.92), rgba(20,15,10,0.92));
+  color: #ffe6b0;
+  font: 600 14px/1 ${FONT};
   letter-spacing: 0.02em;
   cursor: pointer;
-  transition: background 150ms ease, transform 150ms ease, opacity 150ms ease;
-  user-select: none;
+  outline: none;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.08);
+  transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease, opacity 160ms ease;
+  -webkit-tap-highlight-color: transparent;
 }
-.mq-cta:hover { background: rgba(30,24,16,0.7); transform: translateX(-50%) scale(1.03); }
-.mq-cta[data-busy="true"] { opacity: 0.65; pointer-events: none; }
-.mq-title {
-  position: absolute;
-  left: 50%;
-  top: clamp(8px, 4cqi, 16px);
-  transform: translateX(-50%);
-  max-width: 80%;
-  color: #ffffff;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(11px, 3.4cqi, 15px);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-align: center;
-  text-shadow: 0 1px 4px rgba(0,0,0,0.85);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 120ms ease;
+.mq-cta svg { width: 16px; height: 16px; flex: 0 0 auto; }
+.mq-cta:hover, .mq-cta:focus-visible {
+  transform: translateY(-1px);
+  border-color: rgba(255,214,140,0.9);
+  box-shadow: 0 10px 26px rgba(0,0,0,0.55), 0 0 0 3px rgba(255,210,122,0.25), 0 0 24px rgba(255,190,90,0.25);
 }
-.mq-title.visible { opacity: 1; }
+.mq-tv .mq-cta:focus { border-color: #f3d58a; box-shadow: 0 0 0 4px #f3d58a, 0 0 26px rgba(243,213,138,0.5); }
+.mq-cta[data-busy="true"] { opacity: 0.7; }
+.mq-cta-bar { gap: 10px; }
+.mq-cancel {
+  pointer-events: auto;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px 9px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(20,20,24,0.88);
+  color: rgba(245,239,224,0.9);
+  font: 600 14px/1 ${FONT};
+  cursor: pointer;
+  outline: none;
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.mq-cancel svg { width: 14px; height: 14px; }
+.mq-cancel.visible { display: inline-flex; }
+.mq-cancel:hover, .mq-cancel:focus-visible { transform: translateY(-1px); border-color: rgba(255,255,255,0.6); box-shadow: 0 0 0 3px rgba(255,255,255,0.15); }
+.mq-tv .mq-cancel:focus { border-color: #fff; box-shadow: 0 0 0 4px #fff; }
+.mq-cta[data-busy="true"] svg { animation: mq-spin 0.9s linear infinite; }
+@keyframes mq-spin { to { transform: rotate(360deg); } }
+
 .mq-empty {
   position: absolute;
   inset: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 10%;
+  padding: 0 12%;
   text-align: center;
   color: rgba(245,239,224,0.75);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(11px, 3.2cqi, 14px);
-  pointer-events: none;
+  font: 500 14px/1.4 ${FONT};
 }
-.mq-hero {
+
+.mq-pick {
   position: absolute;
   inset: 0;
-  z-index: 3;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: clamp(14px, 4cqi, 40px);
-  padding: clamp(10px, 3cqi, 26px) clamp(14px, 5cqi, 60px);
+  padding: 18px 20px 70px;
   opacity: 0;
   visibility: hidden;
-  pointer-events: none;
-  transition: opacity 200ms ease, visibility 0s linear 200ms;
+  transition: opacity 260ms ease, visibility 0s linear 260ms;
 }
-.mq-hero.visible { opacity: 1; visibility: visible; transition: opacity 200ms ease; }
-/* The dimming veil sits behind the card so the blown-up poster reads clearly. */
-.mq-hero::before {
-  content: "";
+.mq-pick.visible { opacity: 1; visibility: visible; transition: opacity 260ms ease; }
+.mq-pick-bg {
   position: absolute;
-  inset: 0;
-  background: radial-gradient(ellipse at center, rgba(4,5,9,0.62), rgba(3,4,7,0.9));
-  backdrop-filter: blur(4px);
-  opacity: 0;
-  transition: opacity 200ms ease;
+  inset: -40px;
+  width: calc(100% + 80px);
+  height: calc(100% + 80px);
+  object-fit: cover;
+  filter: blur(28px) brightness(0.38) saturate(1.3);
+  transform: scale(1.1);
 }
-.mq-hero.preview::before { opacity: 0.7; }
-.mq-hero.pick::before { opacity: 1; }
-/* preview follows the mouse: never eat pointer events, keep the wall hoverable.
-   pick is a deliberate stop: the card + its button become interactive. */
-.mq-hero.pick { pointer-events: auto; }
-.mq-hero-card {
+.mq-tv .mq-pick-bg, .mq-mobile .mq-pick-bg { display: none; }
+.mq-pick-veil { position: absolute; inset: 0; background: radial-gradient(ellipse at center, rgba(7,7,9,0.55), rgba(7,7,9,0.94)); }
+.mq-pick-card {
   position: relative;
   display: flex;
   align-items: center;
-  gap: clamp(14px, 4cqi, 40px);
-  max-width: 92%;
+  gap: clamp(14px, 4vw, 34px);
+  max-width: 720px;
+  width: 100%;
+  transform: translateY(10px) scale(0.96);
+  transition: transform 340ms cubic-bezier(0.2, 0.9, 0.25, 1.1);
 }
-.mq-hero-poster {
+.mq-pick.visible .mq-pick-card { transform: none; }
+.mq-pick-poster {
   flex: 0 0 auto;
-  height: clamp(150px, 70vh, 300px);
+  height: min(70vh, 300px);
   aspect-ratio: 2 / 3;
+  width: calc(min(70vh, 300px) * 2 / 3);
   object-fit: cover;
   border-radius: 12px;
-  background: #0c0f14;
-  box-shadow: 0 18px 48px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.12), 0 0 60px rgba(120,150,255,0.12);
-  transform: scale(0.86) translateY(6px);
-  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: #15120f;
+  box-shadow: 0 20px 50px rgba(0,0,0,0.75), 0 0 0 1px rgba(255,255,255,0.1), 0 0 60px rgba(255,190,90,0.18);
 }
-.mq-hero.visible .mq-hero-poster { transform: scale(1) translateY(0); }
-.mq-hero-info {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: clamp(6px, 1.6cqi, 14px);
-  min-width: 0;
-  max-width: min(46%, 420px);
-}
-.mq-hero-title {
+.mq-pick-info { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; }
+.mq-pick-kicker { color: #f3c96f; font: 700 11px/1 ${FONT}; letter-spacing: 0.16em; text-transform: uppercase; }
+.mq-pick-title {
   color: #fff;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(16px, 4.6cqi, 30px);
-  font-weight: 700;
-  line-height: 1.12;
-  letter-spacing: 0.01em;
-  text-shadow: 0 2px 10px rgba(0,0,0,0.85);
+  font: 800 clamp(20px, 3.6vw, 32px)/1.1 ${FONT};
+  text-shadow: 0 2px 12px rgba(0,0,0,0.7);
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.mq-hero-count {
-  display: none;
+.mq-pick-year { color: rgba(255,255,255,0.62); font: 500 14px/1 ${FONT}; font-variant-numeric: tabular-nums; }
+.mq-pick-watch {
+  margin-top: 4px;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: rgba(245,239,224,0.82);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(11px, 3cqi, 15px);
-  font-variant-numeric: tabular-nums;
-}
-.mq-hero-count::before {
-  content: "";
-  width: 7px; height: 7px;
-  border-radius: 50%;
-  background: #8ab4ff;
-  box-shadow: 0 0 8px #8ab4ff;
-  animation: mq-pulse 1s ease-in-out infinite;
-}
-@keyframes mq-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
-.mq-hero.pick .mq-hero-count { display: flex; }
-.mq-hero-watch {
-  display: none;
-  margin-top: clamp(2px, 1cqi, 8px);
-  padding: clamp(8px, 2.2cqi, 12px) clamp(16px, 4.5cqi, 26px);
+  padding: 11px 22px 11px 18px;
   border-radius: 999px;
-  border: 1px solid rgba(255,255,255,0.16);
-  background: linear-gradient(135deg, #f5efe0, #d8cbb0);
-  color: #141210;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: clamp(12px, 3.4cqi, 16px);
-  font-weight: 700;
-  letter-spacing: 0.01em;
+  border: 0;
+  background: linear-gradient(180deg, #ffe3a3, #f0bf5c);
+  color: #1b1408;
+  font: 800 15px/1 ${FONT};
+  white-space: nowrap;
   cursor: pointer;
+  outline: none;
+  box-shadow: 0 8px 24px rgba(240,191,92,0.3);
   transition: transform 140ms ease, box-shadow 140ms ease;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.4);
 }
-.mq-hero-watch:hover { transform: translateY(-1px) scale(1.03); box-shadow: 0 10px 26px rgba(0,0,0,0.5); }
-.mq-hero.pick .mq-hero-watch { display: inline-block; }
+.mq-pick-watch svg { width: 14px; height: 14px; }
+.mq-pick-watch:hover, .mq-pick-watch:focus-visible { transform: translateY(-1px) scale(1.03); box-shadow: 0 10px 28px rgba(240,191,92,0.45), 0 0 0 3px rgba(255,227,163,0.35); }
+.mq-tv .mq-pick-watch:focus { box-shadow: 0 0 0 4px #fff, 0 0 26px rgba(255,227,163,0.6); }
+.mq-pick-count { display: flex; flex-direction: column; gap: 6px; width: min(240px, 100%); }
+.mq-pick-count-text { color: rgba(245,239,224,0.72); font: 500 12px/1 ${FONT}; font-variant-numeric: tabular-nums; }
+.mq-pick-bar { height: 3px; border-radius: 3px; background: rgba(255,255,255,0.12); overflow: hidden; }
+.mq-pick-bar > i { display: block; height: 100%; background: #f3c96f; transform-origin: 0 50%; }
 @media (max-width: 520px) {
-  .mq-hero-card { flex-direction: column; gap: 10px; }
-  .mq-hero-poster { height: clamp(120px, 46vh, 190px); }
-  .mq-hero-info { align-items: center; text-align: center; max-width: 88%; }
+  .mq-pick { padding: 14px 16px 64px; }
+  .mq-pick-card { gap: 14px; }
+  .mq-pick-poster { height: min(56vh, 170px); width: calc(min(56vh, 170px) * 2 / 3); }
+  .mq-pick-title { font-size: 19px; }
+  .mq-pick-info { gap: 7px; }
+  .mq-pick-kicker { font-size: 10px; }
+  .mq-pick-year { font-size: 12px; }
+  .mq-pick-watch { padding: 9px 14px 9px 12px; font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mq-pick-card { transition: none; }
 }
 `;
 
-const FALLBACK_CSS = BASE_CSS.replace(/cqi/g, "vw");
+const CLOSE_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+const DICE_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>';
+const PLAY_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>';
 
-export function createOverlay(parent: HTMLElement): OverlayHandle {
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  return node;
+}
+
+export function createOverlay(parent: HTMLElement, surface: Surface): OverlayHandle {
   const style = document.createElement("style");
-  const supportsCq = window.CSS?.supports?.("width: 1cqi") === true;
-  style.textContent = supportsCq
-    ? `.mq-root { container-type: inline-size; }\n${BASE_CSS}`
-    : FALLBACK_CSS;
+  style.textContent = CSS;
   document.head.appendChild(style);
 
-  const root = document.createElement("div");
-  root.className = "mq-root";
-
-  const scene = document.createElement("div");
-  scene.className = "mq-scene";
+  const root = el("div", `mq-root mq-${surface}`);
+  const scene = el("div", "mq-scene");
   root.appendChild(scene);
 
-  const title = document.createElement("div");
-  title.className = "mq-title";
-  root.appendChild(title);
-
-  const cta = document.createElement("button");
+  const bar = el("div", "mq-cta-bar");
+  const cta = el("button", "mq-cta");
   cta.type = "button";
-  cta.className = "mq-cta";
-  root.appendChild(cta);
+  const ctaIcon = el("span", "mq-cta-icon");
+  ctaIcon.innerHTML = DICE_ICON;
+  const ctaText = el("span", "mq-cta-text");
+  cta.appendChild(ctaIcon.firstChild as Node);
+  cta.appendChild(ctaText);
+  bar.appendChild(cta);
+  const cancel = el("button", "mq-cancel");
+  cancel.type = "button";
+  const cancelIcon = el("span", "");
+  cancelIcon.innerHTML = CLOSE_ICON;
+  const cancelText = el("span", "");
+  cancel.appendChild(cancelIcon.firstChild as Node);
+  cancel.appendChild(cancelText);
+  bar.appendChild(cancel);
 
-  const empty = document.createElement("div");
-  empty.className = "mq-empty";
+  const empty = el("div", "mq-empty");
   empty.style.display = "none";
+
+  const pick = el("div", "mq-pick");
+  const pickBg = el("img", "mq-pick-bg");
+  pickBg.alt = "";
+  const veil = el("div", "mq-pick-veil");
+  const card = el("div", "mq-pick-card");
+  const poster = el("img", "mq-pick-poster");
+  poster.alt = "";
+  poster.decoding = "async";
+  const info = el("div", "mq-pick-info");
+  const kicker = el("div", "mq-pick-kicker");
+  const title = el("div", "mq-pick-title");
+  const year = el("div", "mq-pick-year");
+  const watch = el("button", "mq-pick-watch");
+  watch.type = "button";
+  const watchIcon = el("span", "");
+  watchIcon.innerHTML = PLAY_ICON;
+  const watchText = el("span", "");
+  watch.appendChild(watchIcon.firstChild as Node);
+  watch.appendChild(watchText);
+  const count = el("div", "mq-pick-count");
+  const countText = el("div", "mq-pick-count-text");
+  const countBar = el("div", "mq-pick-bar");
+  const countFill = el("i", "");
+  countBar.appendChild(countFill);
+  count.appendChild(countText);
+  count.appendChild(countBar);
+  info.appendChild(kicker);
+  info.appendChild(title);
+  info.appendChild(year);
+  info.appendChild(watch);
+  info.appendChild(count);
+  card.appendChild(poster);
+  card.appendChild(info);
+  pick.appendChild(pickBg);
+  pick.appendChild(veil);
+  pick.appendChild(card);
+
+  root.appendChild(pick);
   root.appendChild(empty);
-
-  const hero = document.createElement("div");
-  hero.className = "mq-hero";
-  const heroCard = document.createElement("div");
-  heroCard.className = "mq-hero-card";
-  const heroPoster = document.createElement("img");
-  heroPoster.className = "mq-hero-poster";
-  heroPoster.alt = "";
-  heroPoster.decoding = "async";
-  const heroInfo = document.createElement("div");
-  heroInfo.className = "mq-hero-info";
-  const heroTitle = document.createElement("div");
-  heroTitle.className = "mq-hero-title";
-  const heroCount = document.createElement("div");
-  heroCount.className = "mq-hero-count";
-  const heroWatch = document.createElement("button");
-  heroWatch.type = "button";
-  heroWatch.className = "mq-hero-watch";
-  heroInfo.appendChild(heroTitle);
-  heroInfo.appendChild(heroCount);
-  heroInfo.appendChild(heroWatch);
-  heroCard.appendChild(heroPoster);
-  heroCard.appendChild(heroInfo);
-  hero.appendChild(heroCard);
-  root.appendChild(hero);
-
+  root.appendChild(bar);
   parent.appendChild(root);
 
   let ctaCb: (() => void) | null = null;
-  const onCtaClick = () => ctaCb?.();
-  cta.addEventListener("click", onCtaClick);
+  const onCta = () => ctaCb?.();
+  cta.addEventListener("click", onCta);
+  let watchCb: (() => void) | null = null;
+  const onWatchClick = () => watchCb?.();
+  watch.addEventListener("click", onWatchClick);
+  let cancelCb: (() => void) | null = null;
+  const onCancelClick = () => cancelCb?.();
+  cancel.addEventListener("click", onCancelClick);
 
-  let heroWatchCb: (() => void) | null = null;
-  const onHeroWatchClick = () => heroWatchCb?.();
-  heroWatch.addEventListener("click", onHeroWatchClick);
+  // Remote and keyboard inside the shell: left/right between the bar's two
+  // buttons, down from "watch now" to the bar, up back to it, Escape cancels.
+  const onKey = (e: KeyboardEvent) => {
+    const active = document.activeElement;
+    const cancelOn = cancel.classList.contains("visible");
+    if (e.key === "Escape" && cancelOn) {
+      e.preventDefault();
+      cancelCb?.();
+      return;
+    }
+    if (active === cta && e.key === "ArrowRight" && cancelOn) { e.preventDefault(); cancel.focus(); return; }
+    if (active === cancel && e.key === "ArrowLeft") { e.preventDefault(); cta.focus(); return; }
+    const pickOn = pick.classList.contains("visible");
+    if (pickOn && active === watch && e.key === "ArrowDown") { e.preventDefault(); (cancelOn ? cancel : cta).focus(); return; }
+    if (pickOn && (active === cta || active === cancel) && e.key === "ArrowUp") { e.preventDefault(); watch.focus(); }
+  };
+  document.addEventListener("keydown", onKey);
 
   return {
-    canvasHost: scene,
-    setCtaLabel(text: string) {
-      cta.textContent = text;
+    sceneHost: scene,
+    setCtaLabel(text) {
+      ctaText.textContent = text;
     },
-    setCtaBusy(busy: boolean) {
+    setCtaBusy(busy) {
       cta.dataset.busy = busy ? "true" : "false";
     },
-    onCtaClick(cb: () => void) {
+    onCtaClick(cb) {
       ctaCb = cb;
     },
-    setTitle(text: string | null) {
-      if (!text) {
-        title.classList.remove("visible");
-        return;
-      }
-      title.textContent = text;
-      title.classList.add("visible");
-    },
-    setEmptyMessage(text: string | null) {
+    setEmptyMessage(text) {
       empty.textContent = text ?? "";
       empty.style.display = text ? "flex" : "none";
-      cta.style.display = text ? "none" : "block";
+      bar.style.display = text ? "none" : "flex";
     },
-    showHero(mode: "preview" | "pick", posterUrl: string, title: string) {
-      heroTitle.textContent = title;
-      // Only swap the src when it actually changed, so sweeping across posters
-      // that share a (missing) poster doesn't retrigger the load/flash.
-      if (posterUrl && heroPoster.src !== posterUrl) heroPoster.src = posterUrl;
-      heroPoster.style.visibility = posterUrl ? "visible" : "hidden";
-      if (mode === "pick") {
-        hero.classList.add("pick");
-        hero.classList.remove("preview");
-      } else {
-        hero.classList.add("preview");
-        hero.classList.remove("pick");
-        heroCount.textContent = "";
+    showPick(p) {
+      poster.removeAttribute("src");
+      title.textContent = p.title;
+      year.textContent = p.year ? String(p.year) : "";
+      year.style.display = p.year ? "block" : "none";
+      poster.style.visibility = p.posterUrl ? "visible" : "hidden";
+      if (p.posterUrl) {
+        poster.src = p.posterUrl;
+        if (surface === "web") pickBg.src = p.posterUrl;
       }
-      hero.classList.add("visible");
+      // The bar empties over the whole hold in one CSS transition.
+      countFill.style.transition = "none";
+      countFill.style.transform = "scaleX(1)";
+      void countFill.offsetWidth;
+      countFill.style.transition = `transform ${p.holdMs}ms linear`;
+      countFill.style.transform = "scaleX(0)";
+      pick.classList.add("visible");
+      // The remote lands on "watch now", the obvious next press.
+      watch.focus({ preventScroll: true });
     },
-    setHeroCountdown(text: string | null) {
-      heroCount.textContent = text ?? "";
+    setCountdown(text) {
+      countText.textContent = text;
     },
-    setHeroWatchLabel(text: string) {
-      heroWatch.textContent = text;
+    setWatchLabel(text) {
+      watchText.textContent = text;
     },
-    onHeroWatch(cb: () => void) {
-      heroWatchCb = cb;
+    setKicker(text) {
+      kicker.textContent = text;
     },
-    hideHero() {
-      hero.classList.remove("visible", "pick", "preview");
-      heroCount.textContent = "";
+    onWatch(cb) {
+      watchCb = cb;
+    },
+    setPickPoster(url) {
+      if (!url || !pick.classList.contains("visible")) return;
+      poster.src = url;
+      poster.style.visibility = "visible";
+      if (surface === "web") pickBg.src = url;
+    },
+    setCancel(label) {
+      if (label) cancelText.textContent = label;
+      const wasFocused = document.activeElement === cancel;
+      cancel.classList.toggle("visible", !!label);
+      if (!label && wasFocused) cta.focus({ preventScroll: true });
+    },
+    onCancel(cb) {
+      cancelCb = cb;
+    },
+    hidePick() {
+      const hadFocus = pick.contains(document.activeElement);
+      pick.classList.remove("visible");
+      if (hadFocus) cta.focus({ preventScroll: true });
+      countText.textContent = "";
+      countFill.style.transition = "none";
+      countFill.style.transform = "scaleX(1)";
     },
     dispose() {
-      cta.removeEventListener("click", onCtaClick);
-      heroWatch.removeEventListener("click", onHeroWatchClick);
+      cta.removeEventListener("click", onCta);
+      watch.removeEventListener("click", onWatchClick);
+      cancel.removeEventListener("click", onCancelClick);
+      document.removeEventListener("keydown", onKey);
       root.remove();
       style.remove();
     },

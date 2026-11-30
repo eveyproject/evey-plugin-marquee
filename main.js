@@ -1,6 +1,6 @@
 // Marquee plugin - backend.
 //
-// Every poster on the wall, the layout, the roulette and the spotlight are
+// Every poster on the wall, the layout and the roulette are
 // computed/loaded entirely in the frontend bundle (the wall reads posters
 // straight from the host's `public` media surface). There is nothing for
 // this process to fetch or compute, so its only job is to keep the gRPC

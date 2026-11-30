@@ -1,41 +1,28 @@
 // Driven port: something able to display the poster wall.
-// The application pushes the wall + drives the roulette; the renderer owns
-// per-frame timing, texture loading and pointer picking.
+// The application decides what goes on the wall and when; the renderer owns
+// the DOM, the motion, the keyboard focus and the roulette animation.
 
-import type { WallLayout } from "../model/wall";
-import type { RouletteSpin } from "../services/roulette";
+import type { Surface, WallPlan } from "../services/wallPlan";
 
 export interface RenderPoster {
   id: string;
   title: string;
-  posterUrl: string;
-}
-
-export interface WallTarget {
-  layout: WallLayout;
-  posters: RenderPoster[]; // same length/order as layout.slots
-}
-
-// How many posters/rows the current device tier can comfortably afford - the
-// application asks for this before building the layout/selecting posters, so
-// a weak device gets a smaller, texture-cheaper wall from the start rather
-// than building a big one and thrashing the texture LRU.
-export interface WallCapacity {
-  posterCount: number;
-  rows: number;
+  year?: number;
 }
 
 export interface SceneRenderer {
-  getCapacity(): WallCapacity;
-  mount(host: HTMLElement): void;
-  setWall(target: WallTarget): void;
-  // Plays the "ce soir, on regarde ?" roulette: sweeps the spotlight through
-  // `spin.steps`, then locks/zooms on `spin.winnerIndex` and calls `onLanded`
-  // once settled. A no-op when the wall is empty or already spinning.
-  runRoulette(spin: RouletteSpin, onLanded: (index: number) => void): void;
-  // Fired when a poster is clicked/tapped (index into the last setWall posters).
+  mount(host: HTMLElement, surface: Surface): void;
+  // Builds the wall for `posters` (index = poster index everywhere below).
+  setWall(plan: WallPlan, posters: RenderPoster[]): void;
+  // Paints a poster once its image arrived; "" keeps the placeholder.
+  setPosterImage(index: number, url: string): void;
+  // Spins the spotlight across the cards currently on screen and lands on
+  // one of them. Returns false when there is nothing to spin on.
+  runRoulette(seed: number, onLanded: (index: number) => void): boolean;
+  // Back to the moving wall after a pick.
+  resetRoulette(): void;
+  setPaused(paused: boolean): void;
+  // A card was clicked, tapped or validated with the remote.
   onActivate(cb: (index: number) => void): void;
-  // Fired on hover/tap-move; null when no poster is under the pointer.
-  onHover(cb: (index: number | null) => void): void;
   dispose(): void;
 }
